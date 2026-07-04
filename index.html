@@ -1,0 +1,475 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0">
+<title>Flow State for LLMs — Tab Model vs Prompt Loop Visualizer</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#0a0a0f;color:#c8c8d4;font-family:'SF Mono',monospace;overflow-x:hidden}
+#app{max-width:960px;margin:0 auto;padding:16px;min-height:100vh;display:flex;flex-direction:column}
+h1{font-size:1.4em;color:#fff;text-align:center;margin:12px 0 4px;letter-spacing:1px}
+.sub{text-align:center;color:#666;font-size:.75em;margin-bottom:12px}
+#mode-bar{display:flex;justify-content:center;gap:8px;margin-bottom:12px;flex-wrap:wrap}
+.mbtn{padding:8px 16px;background:#1a1a2e;border:1px solid #2a2a4e;color:#aaa;border-radius:6px;cursor:pointer;font-family:inherit;font-size:.8em;transition:all .2s}
+.mbtn.on{background:#2a1a4e;border-color:#7b3ff0;color:#fff;box-shadow:0 0 12px #7b3ff040}
+.mbtn:hover{border-color:#7b3ff0}
+#canvas-wrap{flex:1;min-height:520px;position:relative;border-radius:12px;overflow:hidden;border:1px solid #1a1a3e}
+canvas{display:block;width:100%;height:100%}
+#hud{position:absolute;top:12px;right:12px;background:#0a0a1aee;border:1px solid #2a2a4e;border-radius:8px;padding:12px;font-size:.7em;min-width:180px;pointer-events:none}
+#hud h3{color:#7b3ff0;font-size:1em;margin-bottom:8px}
+.hud-row{display:flex;justify-content:space-between;margin:3px 0}
+.hud-label{color:#666}
+.hud-val{color:#4ade80;font-weight:bold}
+#log{max-height:120px;overflow-y:auto;margin-top:12px;font-size:.65em;color:#555;border-top:1px solid #1a1a2e;padding-top:8px}
+.log-entry{padding:2px 0;border-bottom:1px solid #0e0e1a}
+.log-entry span{color:#7b3ff0}
+#flow-meter{position:absolute;bottom:12px;left:12px;background:#0a0a1aee;border:1px solid #2a2a4e;border-radius:8px;padding:10px 14px;font-size:.7em;pointer-events:none}
+#flow-meter .bar{width:160px;height:8px;background:#1a1a2e;border-radius:4px;overflow:hidden;margin-top:4px}
+#flow-meter .fill{height:100%;background:linear-gradient(90deg,#7b3ff0,#4ade80);border-radius:4px;transition:width .3s}
+</style>
+</head>
+<body>
+<div id="app">
+<h1>Flow State for LLMs</h1>
+<p class="sub">Tab Model vs Prompt Loop — Interactive Comparison</p>
+<div id="mode-bar">
+<button class="mbtn on" data-mode="loop">Prompt Loop</button>
+<button class="mbtn" data-mode="tab">Tab Model</button>
+<button class="mbtn" data-mode="compare">Comparison</button>
+</div>
+<div id="canvas-wrap">
+<canvas id="c"></canvas>
+<div id="hud"><h3>Metrics</h3><div id="hud-content"></div></div>
+<div id="flow-meter"><div style="color:#888">Flow State Duration</div><div class="bar"><div class="fill" id="flow-fill"></div></div><div id="flow-val" style="margin-top:4px;color:#4ade80">0s</div></div>
+</div>
+<div id="log"></div>
+</div>
+<script>
+// Seeded PRNG
+function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;var t=Math.imul(a^a>>>15,1|a);t^=t+Math.imul(t^t>>>7,61|t);return((t^t>>>14)>>>0)/4294967296}}
+const rng=mulberry32(20250704);
+function rand(min,max){return min+rng()*(max-min)}
+function randInt(min,max){return Math.floor(rand(min,max))}
+
+// State
+let mode='loop';
+let W,H;
+let time=0;
+let flowState=0;
+let taskQueue=[];
+let contextTokens=[];
+let particles=[];
+let tabs=[];
+let metrics={loops:0,tasksDone:0,contextLoss:0,flowTime:0};
+let logEntries=[];
+
+const canvas=document.getElementById('c');
+const ctx=canvas.getContext('2d');
+
+const MODES=['loop','tab','compare'];
+function resize(){
+const wrap=document.getElementById('canvas-wrap');
+W=canvas.width=wrap.clientWidth;
+H=canvas.height=Math.max(520,wrap.clientHeight);
+}
+resize();
+window.addEventListener('resize',resize);
+
+// Touch swipe
+let touchStartX=0;
+canvas.addEventListener('touchstart',e=>{touchStartX=e.touches[0].clientX},{passive:true});
+canvas.addEventListener('touchend',e=>{
+const dx=e.changedTouches[0].clientX-touchStartX;
+if(Math.abs(dx)>50){
+const ci=MODES.indexOf(mode);
+const ni=(ci+(dx>0?1:2))%3;
+setMode(MODES[ni]);
+}
+},{passive:true});
+
+// Mode buttons
+document.querySelectorAll('.mbtn').forEach(btn=>{
+btn.addEventListener('click',()=>setMode(btn.dataset.mode));
+});
+function setMode(m){
+mode=m;
+document.querySelectorAll('.mbtn').forEach(b=>b.classList.toggle('on',b.dataset.mode===m));
+if(m==='loop')initLoop();
+else if(m==='tab')initTab();
+else initCompare();
+}
+
+// --- Loop Mode ---
+let loopState='idle';
+let loopTimer=0;
+let brakeParticles=[];
+
+function initLoop(){
+loopState='idle';loopTimer=0;
+taskQueue=['Refactor auth module','Fix regex in parser','Add tests for utils','Update deps','Optimize DB query'];
+brakeParticles=[];
+for(let i=0;i<40;i++){
+brakeParticles.push({x:rand(20,W-20),y:rand(40,H-40),r:rand(2,4),vx:rand(-.5,.5),vy:rand(-.5,.5),c:['#7b3ff0','#4ade80','#f59e0b'][randInt(0,3)]});
+}
+}
+
+// --- Tab Mode ---
+let tabStates=['active','idle','processing','blocked'];
+let activeTab=0;
+
+function initTab(){
+tabs=[{name:'Auth Refactor',status:'processing',tokens:32,progress:rand(30,80)},{name:'Parser Fix',status:'active',tokens:18,progress:rand(60,90)},{name:'Test Suite',status:'processing',tokens:24,progress:rand(20,50)},{name:'Dep Update',status:'idle',tokens:8,progress:0}];
+}
+
+// --- Compare Mode ---
+function initCompare(){
+metrics={loops:0,tasksDone:0,contextLoss:0,flowTime:0};
+}
+
+// --- Drawing helpers ---
+function drawGlow(x,y,r,c){
+const g=ctx.createRadialGradient(x,y,0,x,y,r);
+g.addColorStop(0,c);g.addColorStop(1,'transparent');
+ctx.fillStyle=g;ctx.beginPath();ctx.arc(x,y,r,0,Math.PI*2);ctx.fill();
+}
+function drawBar(x,y,w,h,pct,c1,c2){
+ctx.fillStyle='#1a1a2e';ctx.fillRect(x,y,w,h);
+if(pct>0){
+const grad=ctx.createLinearGradient(x,y,x+w*pct,y);
+grad.addColorStop(0,c1);grad.addColorStop(1,c2);
+ctx.fillStyle=grad;ctx.fillRect(x,y,Math.floor(w*pct),h);
+}
+ctx.strokeStyle='#2a2a4e';ctx.lineWidth=1;ctx.strokeRect(x,y,w,h);
+}
+
+// --- Loop Mode Render ---
+function drawLoop(t){
+ctx.fillStyle='#0a0a0f';ctx.fillRect(0,0,W,H);
+const cx=W/2,cy=H/2;
+const r=Math.min(W,H)*.25;
+// Draw cycle
+ctx.strokeStyle='#7b3ff030';ctx.lineWidth=3;
+ctx.beginPath();ctx.arc(cx,cy,r,0,Math.PI*2);ctx.stroke();
+// Draw orbiting tokens
+const orbitAngle=t*2;
+for(let i=0;i<12;i++){
+const a=orbitAngle+i*Math.PI*2/12;
+const px=cx+Math.cos(a)*r;
+const py=cy+Math.sin(a)*r;
+ctx.fillStyle='#7b3ff0';
+ctx.beginPath();ctx.arc(px,py,4,0,Math.PI*2);ctx.fill();
+drawGlow(px,py,12,'#7b3ff060');
+}
+// Brake visualization
+if(loopState==='waiting'){
+const brakeAlpha=.3+Math.sin(t*8)*.3;
+ctx.fillStyle=`rgba(239,68,68,${brakeAlpha})`;
+ctx.font='bold 32px monospace';ctx.textAlign='center';
+ctx.fillText('🛑 BRAKE',cx,cy-30);
+ctx.font='16px monospace';ctx.fillStyle='#ef444480';
+ctx.fillText('Context Switching...',cx,cy);
+// Red particles scatter
+for(const p of brakeParticles){
+p.x+=p.vx;p.y+=p.vy;
+if(p.x<10||p.x>W-10)p.vx*=-1;
+if(p.y<10||p.y>H-10)p.vy*=-1;
+ctx.fillStyle='#ef444460';
+ctx.beginPath();ctx.arc(p.x,p.y,p.r,0,Math.PI*2);ctx.fill();
+}
+}else{
+// Active flow
+const progress=(loopTimer%3)/3;
+const drawAngle=progress*Math.PI*2;
+ctx.strokeStyle='#4ade8080';ctx.lineWidth=4;
+ctx.beginPath();ctx.arc(cx,cy,r,0,drawAngle);ctx.stroke();
+ctx.fillStyle='#4ade80';ctx.font='bold 18px monospace';ctx.textAlign='center';
+ctx.fillText('Processing...',cx,cy-20);
+ctx.fillStyle='#4ade8080';ctx.font='14px monospace';
+ctx.fillText('Tokens flowing →',cx,cy+10);
+}
+// Task queue
+ctx.fillStyle='#333';ctx.font='12px monospace';ctx.textAlign='left';
+const qx=W-160,qy=50;
+ctx.fillStyle='#222';ctx.fillRect(qx,qy,150,taskQueue.length*22+30);
+ctx.strokeStyle='#333';ctx.strokeRect(qx,qy,150,taskQueue.length*22+30);
+ctx.fillStyle='#666';ctx.fillText('TASK QUEUE',qx+10,qy+18);
+taskQueue.forEach((task,i)=>{
+ctx.fillStyle=i===0?'#7b3ff0':'#555';
+ctx.font=i===0?'bold 11px monospace':'11px monospace';
+ctx.fillText((i===0?'▶ ':'  ')+task,qx+10,qy+36+i*22);
+});
+}
+
+// --- Tab Mode Render ---
+function drawTab(t){
+ctx.fillStyle='#0a0a0f';ctx.fillRect(0,0,W,H);
+// Highway metaphor: tabs as stations, tokens as flowing traffic
+const tabY=80;
+const tabH=40;
+const tabW=180;
+const gap=20;
+const startX=(W-tabs.length*(tabW+gap)+gap)/2;
+for(let i=0;i<tabs.length;i++){
+const tx=startX+i*(tabW+gap);
+const tb=tabs[i];
+const active=i===activeTab;
+const alpha=active?1:.5;
+// Tab box
+ctx.globalAlpha=alpha;
+ctx.fillStyle=active?'#2a1a4e':'#1a1a2e';
+ctx.strokeStyle=active?'#7b3ff0':'#2a2a4e';
+ctx.lineWidth=active?2:1;
+roundRect(ctx,tx,tabY,tabW,tabH,8);
+ctx.fill();ctx.stroke();
+ctx.globalAlpha=1;
+// Tab name
+ctx.fillStyle=active?'#fff':'#888';
+ctx.font=(active?'bold ':'')+ '12px monospace';
+ctx.textAlign='center';
+ctx.fillText(tb.name,tx+tabW/2,tabY+20);
+// Progress bar
+drawBar(tx+10,tabY+28,tabW-20,8,tb.progress/100,'#7b3ff0','#4ade80');
+// Status
+ctx.fillStyle=tb.status==='processing'?'#4ade80':tb.status==='blocked'?'#f59e0b':'#666';
+ctx.font='10px monospace';
+ctx.fillText(tb.status.toUpperCase(),tx+tabW/2,tabY+45);
+}
+// Flowing particles between tabs
+for(let i=0;i<tabs.length-1;i++){
+const x1=startX+i*(tabW+gap)+tabW;
+const x2=startX+(i+1)*(tabW+gap);
+const y1=tabY+tabH/2;
+const flowP=((t*1.5+i*.3)%1);
+for(let j=0;j<5;j++){
+const fp=(flowP+j*0.15)%1;
+const px=x1+(x2-x1)*fp;
+const py=y1+Math.sin(fp*Math.PI*4+t)*8;
+const alpha=activeTab===i||activeTab===i+1?.8:.3;
+ctx.globalAlpha=alpha;
+ctx.fillStyle='#7b3ff0';
+drawGlow(px,py,6,'#7b3ff040');
+ctx.beginPath();ctx.arc(px,py,2,0,Math.PI*2);ctx.fill();
+}
+}
+ctx.globalAlpha=1;
+// Instructions
+ctx.fillStyle='#444';ctx.font='11px monospace';ctx.textAlign='center';
+ctx.fillText('Click a tab to activate • Context flows continuously between tabs',W/2,H-40);
+}
+function roundRect(ctx,x,y,w,h,r){
+ctx.beginPath();ctx.moveTo(x+r,y);ctx.lineTo(x+w-r,y);ctx.quadraticCurveTo(x+w,y,x+w,y+r);
+ctx.lineTo(x+w,y+h-r);ctx.quadraticCurveTo(x+w,y+h,x+w-r,y+h);
+ctx.lineTo(x+r,y+h);ctx.quadraticCurveTo(x,y+h,x,y+h-r);
+ctx.lineTo(x,y+r);ctx.quadraticCurveTo(x,y,x+r,y);ctx.closePath();
+}
+
+// --- Compare Mode Render ---
+function drawCompare(t){
+ctx.fillStyle='#0a0a0f';ctx.fillRect(0,0,W,H);
+const midX=W/2;
+const colW=W/2-20;
+// Divider
+ctx.strokeStyle='#2a2a4e';ctx.lineWidth=1;
+ctx.setLineDash([4,4]);
+ctx.beginPath();ctx.moveTo(midX,20);ctx.lineTo(midX,H-60);ctx.stroke();
+ctx.setLineDash([]);
+// Labels
+ctx.fillStyle='#ef4444';ctx.font='bold 14px monospace';ctx.textAlign='center';
+ctx.fillText('PROMPT LOOP',midX/2+10,30);
+ctx.fillStyle='#4ade80';ctx.fillText('TAB MODEL',midX+10,30);
+// LEFT: Prompt Loop
+const ly=60;
+const lw=colW-30;
+const lx=10;
+// Animated brake circles
+for(let i=0;i<5;i++){
+const brakeT=((t*3+i*0.2)%1);
+const bx=lx+lw/2;
+const by=ly+60+brakeT*120;
+const alpha=1-brakeT;
+ctx.globalAlpha=alpha*.6;
+ctx.fillStyle='#ef4444';
+ctx.beginPath();ctx.arc(bx,by,6*(1-brakeT),0,Math.PI*2);ctx.fill();
+}
+ctx.globalAlpha=1;
+// Stop signs
+for(let i=0;i<3;i++){
+const sx=lx+30+i*(lw-60)/2;
+const sy=ly+50+i*35;
+ctx.fillStyle='#ef444440';
+ctx.font='18px monospace';ctx.textAlign='center';
+ctx.fillText('🛑',sx,sy);
+}
+// Queue
+ctx.fillStyle='#555';ctx.font='11px monospace';ctx.textAlign='left';
+ctx.fillText('QUEUE:',lx+5,ly+160);
+for(let i=0;i<4;i++){
+ctx.fillStyle='#333';
+ctx.fillRect(lx+5,ly+175+i*20,lw-10,16);
+ctx.fillStyle=i===0?'#7b3ff0':'#444';
+ctx.font=i===0?'bold 10px monospace':'10px monospace';
+ctx.fillText(['Refactor Auth','Fix Parser','Add Tests','Update Deps'][i],lx+10,ly+187+i*20);
+}
+// Context loss visualization
+const lossX=lx+10;const lossY=ly+260;
+ctx.fillStyle='#666';ctx.font='11px monospace';
+ctx.fillText('CONTEXT LOST:',lossX,lossY);
+for(let i=0;i<8;i++){
+const lx2=lossX+10+i*18;
+const ly2=lossY+20+Math.sin(t*3+i)*5;
+ctx.fillStyle=i<3?'#ef444460':'#333330';
+ctx.beginPath();ctx.arc(lx2,ly2,6,0,Math.PI*2);ctx.fill();
+}
+// RIGHT: Tab Model
+const tx2=midX+10;
+const ty=60;
+const tw=colW-30;
+// Tab flow lanes
+const lanes=4;
+for(let i=0;i<lanes;i++){
+const laneY=ty+30+i*50;
+// Flow line
+ctx.strokeStyle='#7b3ff020';ctx.lineWidth=2;
+ctx.beginPath();ctx.moveTo(tx2,laneY);ctx.lineTo(tx2+tw-20,laneY);ctx.stroke();
+// Flowing particles
+const flowP=((t*2+i*.25)%1);
+const px=tx2+flowP*(tw-40);
+ctx.fillStyle='#7b3ff0';
+drawGlow(px,laneY,8,'#7b3ff040');
+ctx.beginPath();ctx.arc(px,laneY,3,0,Math.PI*2);ctx.fill();
+// Tab labels on right
+ctx.fillStyle='#4ade80';ctx.font='9px monospace';ctx.textAlign='left';
+ctx.fillText(['Auth','Parser','Tests','Deps'][i],tx2+tw-35,laneY+4);
+}
+// Active tabs display
+const tabsX=tx2;const tabsY=ty+240;
+ctx.fillStyle='#666';ctx.font='11px monospace';ctx.textAlign='left';
+ctx.fillText('ACTIVE CONTEXTS:',tabsX,tabsY);
+for(let i=0;i<4;i++){
+ctx.fillStyle='#4ade8080';
+ctx.fillRect(tabsX+5,tabsY+10+i*18,tw-10,14);
+ctx.fillStyle='#4ade80';ctx.font='10px monospace';
+ctx.fillText('● Running: '+['Auth','Parser','Tests','Deps'][i],tabsX+10,tabsY+21+i*18);
+}
+// Comparison metrics at bottom
+const metricY=H-80;
+ctx.fillStyle='#666';ctx.font='12px monospace';ctx.textAlign='center';
+ctx.fillText('METRICS',W/2,metricY);
+// Flow state meters
+const mW=120;const mH=10;const mY=metricY+15;
+ctx.fillStyle='#555';ctx.font='10px monospace';ctx.textAlign='right';
+ctx.fillText('Flow State',midX-mW/2-5,mY+8);
+drawBar(midX-mW/2,mY,mW,mH,.3,'#ef4444','#f59e0b');
+ctx.fillStyle='#555';ctx.textAlign='left';
+ctx.fillText('Flow State',midX+mW/2+5,mY+8);
+drawBar(midX+mW/2,mY,mW,mH,.85,'#7b3ff0','#4ade80');
+// Labels under bars
+ctx.fillStyle='#ef4444';ctx.font='9px monospace';ctx.textAlign='center';
+ctx.fillText('12s',midX-mW/2+mW/2,metricY+32);
+ctx.fillStyle='#4ade80';
+ctx.fillText('47s',midX+mW/2+mW/2,metricY+32);
+}
+
+// --- Update logic ---
+function update(t){
+flowState=Math.min(100,flowState+.1);
+metrics.flowTime++;
+if(mode==='loop'){
+loopTimer++;
+if(loopTimer>3&&loopState==='processing'){
+loopState='waiting';
+metrics.loops++;
+metrics.contextLoss++;
+addLog('Context switched — flow broken!');
+setTimeout(()=>{loopState='processing';loopTimer=0;},500);
+}
+if(loopTimer>5)loopTimer=0;
+}
+if(mode==='tab'){
+if(t%200===0){
+const ri=randInt(0,tabs.length-1);
+const statuses=['active','processing','idle','blocked'];
+tabs[ri].status=statuses[randInt(0,statuses.length)];
+tabs[ri].progress=Math.min(100,tabs[ri].progress+rand(5,25));
+if(tabs[ri].progress>=100){
+tabs[ri].progress=0;
+metrics.tasksDone++;
+addLog('Task completed: '+tabs[ri].name);
+}
+}
+if(t%120===0){
+activeTab=randInt(0,tabs.length-1);
+addLog('Switched to tab: '+tabs[activeTab].name);
+}
+}
+if(mode==='compare'&&t%100===0){
+metrics.loops++;
+if(rand(0,1)>.5)metrics.tasksDone++;
+}
+}
+
+// Log
+function addLog(msg){
+logEntries.unshift('['+new Date().toLocaleTimeString()+'] <span>'+msg+'</span>');
+if(logEntries.length>30)logEntries.pop();
+const logDiv=document.getElementById('log');
+logDiv.innerHTML=logEntries.map(e=>'<div class="log-entry">'+e+'</div>').join('');
+}
+
+// HUD
+function updateHUD(){
+const hud=document.getElementById('hud-content');
+const fill=document.getElementById('flow-fill');
+const flowVal=document.getElementById('flow-val');
+if(mode==='loop'){
+hud.innerHTML=`
+<div class="hud-row"><span class="hud-label">Loops</span><span class="hud-val">${metrics.loops}</span></div>
+<div class="hud-row"><span class="hud-label">Tasks Done</span><span class="hud-val">${metrics.tasksDone}</span></div>
+<div class="hud-row"><span class="hud-label">Context Lost</span><span class="hud-val" style="color:#ef4444">${metrics.contextLoss}</span></div>
+<div class="hud-row"><span class="hud-label">State</span><span class="hud-val" style="color:${loopState==='waiting'?'#ef4444':'#4ade80'}">${loopState==='waiting'?'BRAKING':'FLOWING'}</span></div>`;
+fill.style.width=Math.min(100,flowState)+'%';
+flowVal.textContent=Math.floor(flowState)+'s';
+}
+if(mode==='tab'){
+hud.innerHTML=`
+<div class="hud-row"><span class="hud-label">Active Tabs</span><span class="hud-val">${tabs.filter(t=>t.status==='processing'||t.status==='active').length}</span></div>
+<div class="hud-row"><span class="hud-label">Tasks Done</span><span class="hud-val">${metrics.tasksDone}</span></div>
+<div class="hud-row"><span class="hud-label">Context Retained</span><span class="hud-val" style="color:#4ade80">100%</span></div>
+<div class="hud-row"><span class="hud-label">Flow State</span><span class="hud-val" style="color:#4ade80">SUSTAINED</span></div>`;
+fill.style.width=Math.min(100,flowState)+'%';
+flowVal.textContent=Math.floor(flowState)+'s';
+}
+if(mode==='compare'){
+hud.innerHTML=`
+<div class="hud-row"><span class="hud-label">Loops</span><span class="hud-val">${metrics.loops}</span></div>
+<div class="hud-row"><span class="hud-label">Tasks Done</span><span class="hud-val">${metrics.tasksDone}</span></div>
+<div class="hud-row"><span class="hud-label">Context Loss (Loop)</span><span class="hud-val" style="color:#ef4444">${metrics.contextLoss}</span></div>`;
+fill.style.width=Math.min(100,flowState)+'%';
+flowVal.textContent=Math.floor(flowState)+'s';
+}
+}
+
+// --- Init ---
+initLoop();
+addLog('Flow State Visualizer initialized');
+addLog('Select a mode to begin comparison');
+setInterval(updateHUD,500);
+
+// --- Main loop ---
+let lastTime=0;
+function loop(ts){
+const t=ts/1000;
+time=t;
+ctx.clearRect(0,0,W,H);
+if(mode==='loop')drawLoop(t);
+else if(mode==='tab')drawTab(t);
+else drawCompare(t);
+update(t);
+lastTime=ts;
+requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
